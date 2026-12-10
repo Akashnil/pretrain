@@ -5,6 +5,9 @@ Clean, high-efficiency LLM pre-training stack built from scratch in PyTorch 2.x.
 - **System Design & Cloud Compute Guide:** [`docs/DESIGN.md`](docs/DESIGN.md)
 - **Stage 1 Technical Choices & PreTrainBench Synthesis:** [`docs/STAGE1_CHOICES.md`](docs/STAGE1_CHOICES.md)
 
+![PreTrain Live Training Dashboard (`smoke_32m` on Desktop RTX 3080)](docs/assets/live_dashboard_smoke32m.png)
+*Zero-dependency live training dashboard (`runs/<run_name>/dashboard.html`, auto-refreshing every 15s) from a ~10-minute `ModernGPT-32M` smoke run on a Windows desktop RTX 3080 (`43,728 tok/s`, `1.95 GB` peak VRAM, `1.3753` held-out 5-genre BPB).*
+
 ---
 
 ## Key Technical Highlights
