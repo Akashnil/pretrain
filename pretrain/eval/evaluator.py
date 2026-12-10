@@ -187,7 +187,8 @@ def evaluate_5genre_bpb(
     by_genre_bytes: Dict[str, int] = {g: 0 for g in PRETRAINBENCH_GENRE_WEIGHTS}
     by_genre_docs: Dict[str, int] = {g: 0 for g in PRETRAINBENCH_GENRE_WEIGHTS}
 
-    rows = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    with path.open("r", encoding="utf-8") as jf:
+        rows = [json.loads(line) for line in jf if line.strip()]
     iterator = tqdm(rows, desc="5-Genre BPB", leave=False) if show_progress else rows
 
     for row in iterator:

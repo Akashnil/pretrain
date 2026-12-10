@@ -448,11 +448,11 @@ def prepare_dataset(
     with val_jsonl.open("w", encoding="utf-8") as fv:
         for g in genres:
             for item in val_docs[g]:
-                fv.write(json.dumps(item, ensure_ascii=False) + "\n")
+                fv.write(json.dumps(item, ensure_ascii=True) + "\n")
     with test_jsonl.open("w", encoding="utf-8") as ft:
         for g in genres:
             for item in test_docs[g]:
-                ft.write(json.dumps(item, ensure_ascii=False) + "\n")
+                ft.write(json.dumps(item, ensure_ascii=True) + "\n")
 
     decontam.add_eval_texts([item["text"] for g in genres for item in test_docs[g]])
     # Re-filter Phase-1 buffered candidate docs against the newly indexed held-out 5-genre test docs

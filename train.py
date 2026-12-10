@@ -110,31 +110,32 @@ def evaluate_fast_val_bpb(
     docs_by_g = {g: 0 for g in genres}
 
     max_ctx = min(raw_model.cfg.max_seq_len, 2048)
-    for line in val_jsonl.read_text(encoding="utf-8").splitlines():
-        if not line.strip():
-            continue
-        row = json.loads(line)
-        g = row.get("genre")
-        if g not in nll_by_g or docs_by_g[g] >= max_docs_per_genre:
-            continue
-        txt = row["text"][:8192]
-        b_len = len(txt.encode("utf-8"))
-        toks = tokenizer.encode(txt, prepend_bos=True)
-        if len(toks) < 2 or b_len == 0:
-            continue
-        if len(toks) > max_ctx + 1:
-            # Score up to max_ctx tokens during fast periodic check; adjust byte count proportionally
-            ratio = max_ctx / (len(toks) - 1)
-            toks = toks[: max_ctx + 1]
-            b_len = max(1, int(round(b_len * ratio)))
+    with val_jsonl.open("r", encoding="utf-8") as vf:
+        for line in vf:
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            g = row.get("genre")
+            if g not in nll_by_g or docs_by_g[g] >= max_docs_per_genre:
+                continue
+            txt = row["text"][:8192]
+            b_len = len(txt.encode("utf-8"))
+            toks = tokenizer.encode(txt, prepend_bos=True)
+            if len(toks) < 2 or b_len == 0:
+                continue
+            if len(toks) > max_ctx + 1:
+                # Score up to max_ctx tokens during fast periodic check; adjust byte count proportionally
+                ratio = max_ctx / (len(toks) - 1)
+                toks = toks[: max_ctx + 1]
+                b_len = max(1, int(round(b_len * ratio)))
 
-        seq = torch.tensor([toks], dtype=torch.long, device=device)
-        with amp_ctx:
-            _, loss_mean = raw_model(seq[:, :-1], targets=seq[:, 1:], return_logits=False)
-        assert loss_mean is not None
-        nll_by_g[g] += float(loss_mean.item()) * (len(toks) - 1)
-        bytes_by_g[g] += b_len
-        docs_by_g[g] += 1
+            seq = torch.tensor([toks], dtype=torch.long, device=device)
+            with amp_ctx:
+                _, loss_mean = raw_model(seq[:, :-1], targets=seq[:, 1:], return_logits=False)
+            assert loss_mean is not None
+            nll_by_g[g] += float(loss_mean.item()) * (len(toks) - 1)
+            bytes_by_g[g] += b_len
+            docs_by_g[g] += 1
 
     if was_training:
         raw_model.train()

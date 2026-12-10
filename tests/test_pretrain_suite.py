@@ -162,3 +162,26 @@ def test_end_to_end_prepare_train_resume_export_and_eval(tmp_path: Path) -> None
         show_progress=False,
     )
     assert 0.2 < float(bpb["pretrainbench_weighted_bpb"]) < 5.0
+
+
+def test_jsonl_unicode_line_separators_in_val_bpb(tmp_path: Path) -> None:
+    """Ensure U+2028, U+2029, form-feed (\\x0c), and NEL (\\x85) inside web docs never break JSONL parsing."""
+    import json
+    from contextlib import nullcontext
+
+    from train import evaluate_fast_val_bpb
+
+    corpus = ["Scientific text with Unicode separators \u2028 and \u2029 and \x0c form-feed." * 4] * 10
+    tok = train_custom_bpe_tokenizer(corpus, tmp_path / "tok_u", vocab_size=384)
+    val_file = tmp_path / "bpb_5genre_val.jsonl"
+    with val_file.open("w", encoding="utf-8") as f:
+        for g in ("science", "code", "encyclopedia", "news", "fiction"):
+            row = {"genre": g, "text": f"Header\u2028Body\u2029PageBreak\x0cNextLine\x85Footer for {g} " * 5}
+            # Intentionally write with ensure_ascii=False to test raw Unicode separator resilience
+            f.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+    model = ModernGPT(
+        ModelConfig(vocab_size=tok.vocab_size, padded_vocab_size=tok.padded_vocab_size, n_layers=2, d_model=64, n_heads=4, n_kv_heads=2, d_ff=128)
+    )
+    metrics = evaluate_fast_val_bpb(model, tok, val_file, torch.device("cpu"), nullcontext())
+    assert "val_bpb_weighted" in metrics

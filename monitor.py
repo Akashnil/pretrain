@@ -56,17 +56,18 @@ def build_dashboard(run_dir: Path) -> str:
 
     train_rows = []
     val_rows = []
-    for line in metrics_path.read_text(encoding="utf-8").splitlines():
-        if not line.strip():
-            continue
-        try:
-            row = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if row.get("type") == "train":
-            train_rows.append(row)
-        elif row.get("type") == "val":
-            val_rows.append(row)
+    with metrics_path.open("r", encoding="utf-8") as mf:
+        for line in mf:
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if row.get("type") == "train":
+                train_rows.append(row)
+            elif row.get("type") == "val":
+                val_rows.append(row)
 
     if not train_rows:
         return "metrics.jsonl exists, waiting for step 1..."
