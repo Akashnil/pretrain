@@ -28,6 +28,7 @@ import torch.distributed as dist
 from torch.nn.parallel import DistributedDataParallel as DDP
 
 from pretrain.data.dataloader import ShardedTokenLoader
+from monitor import build_dashboard
 from pretrain.export_hf import export_to_huggingface, verify_pretrainbench_contract
 from pretrain.model.config import TrainConfig
 from pretrain.model.modern_gpt import ModernGPT
@@ -195,6 +196,7 @@ def train(
     resume: Optional[str] = None,
     max_steps_override: Optional[int] = None,
     target_hours_override: Optional[float] = None,
+    use_wandb: bool = False,
 ) -> Path:
     is_ddp, rank, local_rank, world_size, device = _init_distributed()
     is_master = rank == 0
@@ -347,151 +349,214 @@ def train(
         print("=" * 78)
 
     metrics_file = out_dir / "metrics.jsonl"
+    wandb_run = None
+    if use_wandb and is_master:
+        try:
+            import wandb
+
+            wandb_run = wandb.init(project="PreTrain", name=cfg.run_name, config=cfg.model.to_dict())
+        except Exception as exc:  # noqa: BLE001
+            print(f"[WandB] Could not initialize wandb ({exc}); continuing with local JSONL + HTML dashboard.")
+
     run_start_time = time.time()
     calib_start_time: Optional[float] = None
     calib_start_tokens: int = 0
     calibrated_wall_target = start_step > 60
+    best_val_bpb = float("inf")
+    interrupted = False
 
     step = start_step
-    while step < scheduler.total_steps:
-        step_t0 = time.time()
+    try:
+        while step < scheduler.total_steps:
+            step_t0 = time.time()
 
-        # Check transition into Stage-2 Cooldown & Progressive Context Extension (1024 -> 2048)
-        entering_cooldown = scheduler.in_cooldown(step)
-        if entering_cooldown and not in_stage2:
-            in_stage2 = True
-            if is_master:
-                print(
-                    f"\n>>> [Step {step:,}] Entering Stage-2 WSD Cooldown! "
-                    f"Switching to Enrichment Shards & extending context {cfg.stage1_seq_len} -> {cfg.stage2_seq_len} <<<"
-                )
-
-        active_seq_len = cfg.stage2_seq_len if in_stage2 else cfg.stage1_seq_len
-        active_micro_bs = cfg.stage2_micro_batch_size if in_stage2 else cfg.stage1_micro_batch_size
-        active_loader = (loader_s2 if (in_stage2 and loader_s2 is not None) else loader_s1)
-        if active_loader.seq_len != active_seq_len or active_loader.micro_batch_size != active_micro_bs:
-            active_loader.reconfigure_window(active_micro_bs, active_seq_len)
-
-        tokens_per_micro = active_micro_bs * active_seq_len * world_size
-        grad_accum_steps = max(1, cfg.global_batch_tokens // tokens_per_micro)
-        actual_step_tokens = tokens_per_micro * grad_accum_steps
-
-        lr_mult = scheduler.get_multiplier(step)
-        optimizer.set_lr_multiplier(lr_mult)
-        optimizer.zero_grad(set_to_none=True)
-
-        loss_accum = 0.0
-        for micro_idx in range(grad_accum_steps):
-            x, y = active_loader.next_batch()
-            sync_ctx = (
-                forward_model.no_sync()  # type: ignore[attr-defined]
-                if (is_ddp and micro_idx < grad_accum_steps - 1)
-                else nullcontext()
-            )
-            with sync_ctx:
-                with amp_ctx:
-                    _, loss = forward_model(x, targets=y, return_logits=False)
-                assert loss is not None
-                scaled_loss = loss / grad_accum_steps
-                scaled_loss.backward()
-            loss_accum += float(scaled_loss.detach().item())
-
-        if is_ddp:
-            loss_tensor = torch.tensor(loss_accum, device=device)
-            dist.all_reduce(loss_tensor, op=dist.ReduceOp.AVG)
-            loss_accum = float(loss_tensor.item())
-
-        if not math.isfinite(loss_accum):
-            raise RuntimeError(f"Non-finite training loss ({loss_accum}) encountered at step {step}!")
-
-        grad_norm = float(torch.nn.utils.clip_grad_norm_(raw_model.parameters(), cfg.optim.grad_clip).item())
-        optimizer.step()
-
-        step += 1
-        tokens_seen += actual_step_tokens
-
-        if ema is not None:
-            ema.step(raw_model, step)
-
-        step_dt = max(1e-6, time.time() - step_t0)
-        tok_per_sec = actual_step_tokens / step_dt
-        flops_per_tok = raw_model.estimate_flops_per_token(active_seq_len)
-        achieved_tflops = (tok_per_sec * flops_per_tok) / 1e12
-        mfu_pct = 100.0 * achieved_tflops / max(1e-6, gpu_peak_tflops)
-
-        # Overnight wall-clock auto-calibration after 50 warmed-up steps
-        if (
-            cfg.target_wall_hours is not None
-            and not calibrated_wall_target
-            and max_steps_override is None
-        ):
-            if step == start_step + 10:
-                calib_start_time = time.time()
-                calib_start_tokens = tokens_seen
-            elif step == start_step + 50 and calib_start_time is not None:
-                sustained_tps = (tokens_seen - calib_start_tokens) / max(1e-3, time.time() - calib_start_time)
-                # Reserve 12 minutes for periodic validations, EMA showdown, and final HF export
-                usable_sec = max(300.0, cfg.target_wall_hours * 3600.0 - 720.0 - (time.time() - run_start_time))
-                projected_remaining_steps = int((sustained_tps * usable_sec) // cfg.global_batch_tokens)
-                new_total = scheduler.update_total_steps(step + projected_remaining_steps, current_step=step)
-                calibrated_wall_target = True
+            # Check transition into Stage-2 Cooldown & Progressive Context Extension (1024 -> 2048)
+            entering_cooldown = scheduler.in_cooldown(step)
+            if entering_cooldown and not in_stage2:
+                in_stage2 = True
                 if is_master:
                     print(
-                        f"[Auto-Schedule] Measured {sustained_tps:,.0f} tok/s -> calibrated total_steps={new_total:,} "
-                        f"(~{new_total * cfg.global_batch_tokens / 1e9:.2f}B tokens) to fit {cfg.target_wall_hours:.2f}h window."
+                        f"\n>>> [Step {step:,}] Entering Stage-2 WSD Cooldown! "
+                        f"Switching to Enrichment Shards & extending context {cfg.stage1_seq_len} -> {cfg.stage2_seq_len} <<<"
                     )
 
-        if is_master and (step % cfg.log_every_steps == 0 or step == 1 or step == scheduler.total_steps):
-            vram_gb = (
-                torch.cuda.max_memory_allocated(device) / (1024**3)
-                if device.type == "cuda"
-                else 0.0
-            )
-            approx_bpb = loss_accum / (math.log(2.0) * 3.95)
-            stage_tag = "S2-2k" if in_stage2 else "S1-1k"
-            print(
-                f"step {step:6d}/{scheduler.total_steps} [{stage_tag}] | "
-                f"loss {loss_accum:.4f} (~bpb {approx_bpb:.3f}) | "
-                f"lr {optimizer.current_lr():.2e} | gnorm {grad_norm:.2f} | "
-                f"{tok_per_sec:,.0f} tok/s ({mfu_pct:.1f}% MFU) | "
-                f"VRAM {vram_gb:.2f} GB | tok {tokens_seen / 1e6:,.1f}M"
-            )
-            record = {
-                "type": "train",
-                "step": step,
-                "tokens_seen": tokens_seen,
-                "stage": 2 if in_stage2 else 1,
-                "seq_len": active_seq_len,
-                "loss": round(loss_accum, 5),
-                "lr": optimizer.current_lr(),
-                "grad_norm": round(grad_norm, 4),
-                "tok_per_sec": round(tok_per_sec, 1),
-                "mfu_pct": round(mfu_pct, 2),
-                "peak_vram_gb": round(vram_gb, 3),
-                "elapsed_sec": round(time.time() - run_start_time, 1),
-            }
-            with metrics_file.open("a", encoding="utf-8") as fm:
-                fm.write(json.dumps(record) + "\n")
+            active_seq_len = cfg.stage2_seq_len if in_stage2 else cfg.stage1_seq_len
+            active_micro_bs = cfg.stage2_micro_batch_size if in_stage2 else cfg.stage1_micro_batch_size
+            active_loader = loader_s2 if (in_stage2 and loader_s2 is not None) else loader_s1
+            if active_loader.seq_len != active_seq_len or active_loader.micro_batch_size != active_micro_bs:
+                active_loader.reconfigure_window(active_micro_bs, active_seq_len)
 
-        if is_master and cfg.val_every_steps > 0 and (
-            step % cfg.val_every_steps == 0 or step == scheduler.total_steps
-        ):
-            val_metrics = evaluate_fast_val_bpb(raw_model, tokenizer, val_jsonl, device, amp_ctx)
-            if val_metrics:
-                print(
-                    f"  [Val @ step {step:,}] Weighted 5-Genre BPB: {val_metrics['val_bpb_weighted']:.4f} | "
-                    f"Equal BPB: {val_metrics['val_bpb_equal']:.4f}"
+            tokens_per_micro = active_micro_bs * active_seq_len * world_size
+            grad_accum_steps = max(1, cfg.global_batch_tokens // tokens_per_micro)
+            actual_step_tokens = tokens_per_micro * grad_accum_steps
+
+            lr_mult = scheduler.get_multiplier(step)
+            optimizer.set_lr_multiplier(lr_mult)
+            optimizer.zero_grad(set_to_none=True)
+
+            loss_accum = 0.0
+            for micro_idx in range(grad_accum_steps):
+                x, y = active_loader.next_batch()
+                sync_ctx = (
+                    forward_model.no_sync()  # type: ignore[attr-defined]
+                    if (is_ddp and micro_idx < grad_accum_steps - 1)
+                    else nullcontext()
                 )
-                val_record = {"type": "val", "step": step, "tokens_seen": tokens_seen, **val_metrics}
-                with metrics_file.open("a", encoding="utf-8") as fm:
-                    fm.write(json.dumps(val_record) + "\n")
+                with sync_ctx:
+                    with amp_ctx:
+                        _, loss = forward_model(x, targets=y, return_logits=False)
+                    assert loss is not None
+                    scaled_loss = loss / grad_accum_steps
+                    scaled_loss.backward()
+                loss_accum += float(scaled_loss.detach().item())
 
-        if is_master and cfg.ckpt_every_steps > 0 and (
-            step % cfg.ckpt_every_steps == 0 or step == scheduler.total_steps
-        ):
-            ckpt_file = ckpt_dir / f"step_{step:07d}.pt"
+            if is_ddp:
+                loss_tensor = torch.tensor(loss_accum, device=device)
+                dist.all_reduce(loss_tensor, op=dist.ReduceOp.AVG)
+                loss_accum = float(loss_tensor.item())
+
+            if not math.isfinite(loss_accum):
+                raise RuntimeError(f"Non-finite training loss ({loss_accum}) encountered at step {step}!")
+
+            grad_norm = float(torch.nn.utils.clip_grad_norm_(raw_model.parameters(), cfg.optim.grad_clip).item())
+            optimizer.step()
+
+            step += 1
+            tokens_seen += actual_step_tokens
+
+            if ema is not None:
+                ema.step(raw_model, step)
+
+            step_dt = max(1e-6, time.time() - step_t0)
+            tok_per_sec = actual_step_tokens / step_dt
+            flops_per_tok = raw_model.estimate_flops_per_token(active_seq_len)
+            achieved_tflops = (tok_per_sec * flops_per_tok) / 1e12
+            mfu_pct = 100.0 * achieved_tflops / max(1e-6, gpu_peak_tflops)
+            rem_steps = max(0, scheduler.total_steps - step)
+            eta_sec = rem_steps * step_dt
+
+            # Overnight wall-clock auto-calibration after 50 warmed-up steps
+            if (
+                cfg.target_wall_hours is not None
+                and not calibrated_wall_target
+                and max_steps_override is None
+            ):
+                if step == start_step + 10:
+                    calib_start_time = time.time()
+                    calib_start_tokens = tokens_seen
+                elif step == start_step + 50 and calib_start_time is not None:
+                    sustained_tps = (tokens_seen - calib_start_tokens) / max(1e-3, time.time() - calib_start_time)
+                    usable_sec = max(300.0, cfg.target_wall_hours * 3600.0 - 720.0 - (time.time() - run_start_time))
+                    projected_remaining_steps = int((sustained_tps * usable_sec) // cfg.global_batch_tokens)
+                    new_total = scheduler.update_total_steps(step + projected_remaining_steps, current_step=step)
+                    calibrated_wall_target = True
+                    if is_master:
+                        print(
+                            f"[Auto-Schedule] Measured {sustained_tps:,.0f} tok/s -> calibrated total_steps={new_total:,} "
+                            f"(~{new_total * cfg.global_batch_tokens / 1e9:.2f}B tokens) to fit {cfg.target_wall_hours:.2f}h window."
+                        )
+
+            if is_master and (step % cfg.log_every_steps == 0 or step == 1 or step == scheduler.total_steps):
+                vram_gb = (
+                    torch.cuda.max_memory_allocated(device) / (1024**3)
+                    if device.type == "cuda"
+                    else 0.0
+                )
+                approx_bpb = loss_accum / (math.log(2.0) * 3.95)
+                stage_tag = "S2-2k" if in_stage2 else "S1-1k"
+                eta_h, eta_m = int(eta_sec // 3600), int((eta_sec % 3600) // 60)
+                print(
+                    f"step {step:5d}/{scheduler.total_steps} [{stage_tag}] | "
+                    f"loss {loss_accum:.4f} (~bpb {approx_bpb:.3f}) | "
+                    f"lr {optimizer.current_lr():.2e} | gnorm {grad_norm:.2f} | "
+                    f"{tok_per_sec:,.0f} tok/s ({mfu_pct:.1f}% MFU) | "
+                    f"VRAM {vram_gb:.2f}GB | {tokens_seen / 1e6:,.1f}M tok | ETA {eta_h:02d}h{eta_m:02d}m",
+                    flush=True,
+                )
+                record = {
+                    "type": "train",
+                    "step": step,
+                    "total_steps": scheduler.total_steps,
+                    "tokens_seen": tokens_seen,
+                    "stage": 2 if in_stage2 else 1,
+                    "seq_len": active_seq_len,
+                    "loss": round(loss_accum, 5),
+                    "lr": optimizer.current_lr(),
+                    "grad_norm": round(grad_norm, 4),
+                    "tok_per_sec": round(tok_per_sec, 1),
+                    "mfu_pct": round(mfu_pct, 2),
+                    "peak_vram_gb": round(vram_gb, 3),
+                    "elapsed_sec": round(time.time() - run_start_time, 1),
+                    "eta_sec": round(eta_sec, 1),
+                }
+                with metrics_file.open("a", encoding="utf-8") as fm:
+                    fm.write(json.dumps(record) + "\n")
+                build_dashboard(out_dir)
+                if wandb_run is not None:
+                    wandb_run.log(record, step=step)
+
+            if is_master and cfg.val_every_steps > 0 and (
+                step % cfg.val_every_steps == 0 or step == scheduler.total_steps
+            ):
+                val_metrics = evaluate_fast_val_bpb(raw_model, tokenizer, val_jsonl, device, amp_ctx)
+                if val_metrics:
+                    cur_val = val_metrics["val_bpb_weighted"]
+                    is_best = cur_val < best_val_bpb
+                    if is_best:
+                        best_val_bpb = cur_val
+                        save_checkpoint(
+                            ckpt_path=ckpt_dir / "best_val.pt",
+                            step=step,
+                            tokens_seen=tokens_seen,
+                            in_stage2=in_stage2,
+                            raw_model=raw_model,
+                            optimizer=optimizer,
+                            ema=ema,
+                            loader_s1=loader_s1,
+                            loader_s2=loader_s2,
+                            scheduler=scheduler,
+                            cfg=cfg,
+                        )
+                    star = " *NEW BEST*" if is_best else ""
+                    print(
+                        f"  [Val @ step {step:,}] Weighted 5-Genre BPB: {cur_val:.4f} | "
+                        f"Equal BPB: {val_metrics['val_bpb_equal']:.4f}{star}",
+                        flush=True,
+                    )
+                    val_record = {"type": "val", "step": step, "tokens_seen": tokens_seen, **val_metrics}
+                    with metrics_file.open("a", encoding="utf-8") as fm:
+                        fm.write(json.dumps(val_record) + "\n")
+                    build_dashboard(out_dir)
+                    if wandb_run is not None:
+                        wandb_run.log(val_metrics, step=step)
+
+            if is_master and cfg.ckpt_every_steps > 0 and (
+                step % cfg.ckpt_every_steps == 0 or step == scheduler.total_steps
+            ):
+                ckpt_file = ckpt_dir / f"step_{step:07d}.pt"
+                save_checkpoint(
+                    ckpt_path=ckpt_file,
+                    step=step,
+                    tokens_seen=tokens_seen,
+                    in_stage2=in_stage2,
+                    raw_model=raw_model,
+                    optimizer=optimizer,
+                    ema=ema,
+                    loader_s1=loader_s1,
+                    loader_s2=loader_s2,
+                    scheduler=scheduler,
+                    cfg=cfg,
+                )
+                all_ckpts = sorted(ckpt_dir.glob("step_*.pt"))
+                for old in all_ckpts[:-2]:
+                    old.unlink(missing_ok=True)
+    except KeyboardInterrupt:
+        interrupted = True
+        if is_master and step > start_step:
+            emerg_ckpt = ckpt_dir / f"step_{step:07d}.pt"
+            print(f"\n[Ctrl+C Caught] Saving atomic checkpoint at step {step:,} -> {emerg_ckpt}...", flush=True)
             save_checkpoint(
-                ckpt_path=ckpt_file,
+                ckpt_path=emerg_ckpt,
                 step=step,
                 tokens_seen=tokens_seen,
                 in_stage2=in_stage2,
@@ -503,10 +568,6 @@ def train(
                 scheduler=scheduler,
                 cfg=cfg,
             )
-            # Keep disk tidy: retain the 2 most recent periodic checkpoints
-            all_ckpts = sorted(ckpt_dir.glob("step_*.pt"))
-            for old in all_ckpts[:-2]:
-                old.unlink(missing_ok=True)
 
     final_hf_dir = out_dir / "final_model"
     if is_master and cfg.export_hf_on_finish:
@@ -549,7 +610,10 @@ def train(
             "wall_time_hours": round((time.time() - run_start_time) / 3600.0, 4),
         }
         (out_dir / "training_summary.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
-        print(f"[Sanity OK] Exported & verified offline HF model at: {final_hf_dir}")
+        if wandb_run is not None:
+            wandb_run.finish()
+        status_label = "Interrupted & Safely Exported" if interrupted else "Sanity OK"
+        print(f"[{status_label}] Exported & verified offline HF model at: {final_hf_dir}")
 
     if is_ddp:
         dist.destroy_process_group()
@@ -562,6 +626,7 @@ def main() -> None:
     parser.add_argument("--resume", type=str, default="auto", help="'auto', checkpoint path, or 'none'.")
     parser.add_argument("--max-steps", type=int, default=None, help="Optional step cap for smoke testing.")
     parser.add_argument("--target-hours", type=float, default=None, help="Overnight wall-clock target in hours.")
+    parser.add_argument("--wandb", action="store_true", help="Enable optional Weights & Biases live telemetry.")
     args = parser.parse_args()
 
     cfg = TrainConfig.from_yaml(args.config)
@@ -571,6 +636,7 @@ def main() -> None:
         resume=resume_arg,
         max_steps_override=args.max_steps,
         target_hours_override=args.target_hours,
+        use_wandb=args.wandb,
     )
 
 

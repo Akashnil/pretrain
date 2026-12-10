@@ -14,9 +14,9 @@ stage2_micro_batch_size: 4
 precision: bf16
 compile_model: false
 seed: 1337
-log_every_steps: 10
-val_every_steps: 250
-ckpt_every_steps: 500
+log_every_steps: 2
+val_every_steps: 50
+ckpt_every_steps: 100
 export_hf_on_finish: true
 
 model:

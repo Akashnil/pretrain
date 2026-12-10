@@ -406,3 +406,49 @@ def verify_pretrainbench_contract(
         "causality_max_prefix_diff": causal_diff,
         "causality_ok": causal_diff <= 1e-5,
     }
+
+
+def main() -> None:
+    """CLI to export any mid-run `.pt` checkpoint to Hugging Face format (even while training runs!)."""
+    import argparse
+
+    from pretrain.model.config import ModelConfig, TrainConfig
+
+    parser = argparse.ArgumentParser(description="Export a mid-run PreTrain `.pt` checkpoint to HF format.")
+    parser.add_argument("--ckpt", type=str, required=True, help="Path to step_XXXXXXX.pt or best_val.pt")
+    parser.add_argument("--config", type=str, default=None, help="Optional resolved_config.yaml path.")
+    parser.add_argument("--tokenizer-dir", type=str, default="data/tokenizer")
+    parser.add_argument("--out", type=str, required=True, help="Target HF export directory.")
+    parser.add_argument("--prefer-ema", action="store_true", default=True)
+    args = parser.parse_args()
+
+    ckpt_path = Path(args.ckpt)
+    cfg_path = Path(args.config) if args.config else (ckpt_path.parent.parent / "resolved_config.yaml")
+    train_cfg = TrainConfig.from_yaml(cfg_path) if cfg_path.exists() else TrainConfig(model=ModelConfig())
+
+    tok = PreTrainTokenizer.from_pretrained(args.tokenizer_dir)
+    train_cfg.model.vocab_size = tok.vocab_size
+    train_cfg.model.padded_vocab_size = tok.padded_vocab_size
+    train_cfg.model.bos_token_id = tok.bos_token_id
+
+    payload = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    model = ModernGPT(train_cfg.model)
+    model.load_state_dict(payload["model"])
+
+    if args.prefer_ema and payload.get("ema") and payload["ema"].get("num_updates", 0) > 0:
+        shadow = payload["ema"]["shadow"]
+        with torch.no_grad():
+            for name, p in model.named_parameters():
+                if name in shadow:
+                    p.copy_(shadow[name].to(dtype=p.dtype))
+        print(f"[Export] Loaded CPU FP32 EMA weights (step {payload.get('step')}).")
+    else:
+        print(f"[Export] Loaded raw weights (step {payload.get('step')}).")
+
+    export_to_huggingface(model, tok, args.out, export_dtype=torch.bfloat16)
+    sanity = verify_pretrainbench_contract(args.out, device="cpu")
+    print(f"[Done] Exported & verified mid-run HF checkpoint at {args.out}: {sanity}")
+
+
+if __name__ == "__main__":
+    main()
