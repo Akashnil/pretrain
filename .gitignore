@@ -1,0 +1,29 @@
+# Virtual environments & Python caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+build/
+dist/
+
+# Training datasets, tokenizers, checkpoints & run outputs (anchored to repo root)
+/data/
+/data_*/
+/runs/
+/checkpoints/
+/artifacts/
+*.bin
+*.idx
+*.pt
+*.pth
+*.safetensors
+*.tmp
+configs/_*_active.yaml
+
+# Telemetry & OS files
+wandb/
+.DS_Store
+Thumbs.db

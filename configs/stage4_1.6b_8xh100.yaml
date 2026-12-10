@@ -1,0 +1,55 @@
+# Stage 4: XL-1.6B Cloud Scale-Up (~23 hrs on 8x H100 SXM, ~$580) — Full GPT-2 XL Scale Domination
+run_name: stage4_1.6b_8xh100
+output_dir: runs/stage4_1.6b_8xh100
+data_dir: data
+total_tokens: 35000000000
+target_wall_hours: null
+global_batch_tokens: 1048576
+stage1_seq_len: 2048
+stage1_micro_batch_size: 8
+stage2_seq_len: 4096
+stage2_micro_batch_size: 4
+precision: bf16
+compile_model: true
+seed: 1337
+log_every_steps: 20
+val_every_steps: 500
+ckpt_every_steps: 1000
+export_hf_on_finish: true
+
+model:
+  vocab_size: 49152
+  padded_vocab_size: 49152
+  n_layers: 32
+  d_model: 2048
+  n_heads: 16
+  n_kv_heads: 4
+  d_ff: 5504
+  max_seq_len: 8192
+  rope_theta: 100000.0
+  rms_norm_eps: 1.0e-6
+  bos_token_id: 0
+  tie_word_embeddings: false
+  use_qk_norm: true
+  use_value_residual: true
+  use_attn_output_gate: true
+  use_doc_masking: true
+  ce_chunk_tokens: 2048
+  gradient_checkpointing: false
+
+optim:
+  optimizer_type: normuon_adamw
+  lr: 0.0009
+  min_lr_ratio: 0.05
+  weight_decay: 0.1
+  beta1: 0.9
+  beta2: 0.95
+  muon_momentum: 0.95
+  muon_ns_steps: 5
+  grad_clip: 1.0
+  lr_schedule: wsd
+  warmup_fraction: 0.02
+  cooldown_fraction: 0.18
+  ema_enabled: true
+  ema_decay: 0.997
+  ema_update_every: 10

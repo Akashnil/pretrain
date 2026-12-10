@@ -1,0 +1,55 @@
+# Tier 0: Fast Local Desktop RTX 3080 Smoke Test (~31.8M params, ~3-5 minutes)
+run_name: smoke_32m
+output_dir: runs/smoke_32m
+data_dir: data
+total_tokens: 30000000
+target_wall_hours: null
+global_batch_tokens: 65536
+stage1_seq_len: 512
+stage1_micro_batch_size: 8
+stage2_seq_len: 1024
+stage2_micro_batch_size: 4
+precision: bf16
+compile_model: false
+seed: 1337
+log_every_steps: 10
+val_every_steps: 100
+ckpt_every_steps: 200
+export_hf_on_finish: true
+
+model:
+  vocab_size: 49152
+  padded_vocab_size: 49152
+  n_layers: 8
+  d_model: 384
+  n_heads: 6
+  n_kv_heads: 2
+  d_ff: 1024
+  max_seq_len: 2048
+  rope_theta: 100000.0
+  rms_norm_eps: 1.0e-6
+  bos_token_id: 0
+  tie_word_embeddings: true
+  use_qk_norm: true
+  use_value_residual: true
+  use_attn_output_gate: true
+  use_doc_masking: true
+  ce_chunk_tokens: 1024
+  gradient_checkpointing: false
+
+optim:
+  optimizer_type: normuon_adamw
+  lr: 0.002
+  min_lr_ratio: 0.05
+  weight_decay: 0.1
+  beta1: 0.9
+  beta2: 0.95
+  muon_momentum: 0.95
+  muon_ns_steps: 5
+  grad_clip: 1.0
+  lr_schedule: wsd
+  warmup_fraction: 0.04
+  cooldown_fraction: 0.20
+  ema_enabled: true
+  ema_decay: 0.99
+  ema_update_every: 5

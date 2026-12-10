@@ -1,0 +1,57 @@
+# Stage 1: Overnight Windows Desktop RTX 3080 (10 GB VRAM) Flagship Run
+# 138.6M total params (100.8M non-embedding matmul params) | Peak VRAM ~3.3 GB (<5.8 GB free WDDM limit)
+# Pass `--target-hours 9.0` (or edit target_wall_hours) to auto-fit your exact overnight sleep window!
+run_name: stage1_139m_overnight_3080
+output_dir: runs/stage1_139m_overnight_3080
+data_dir: data
+total_tokens: 650000000
+target_wall_hours: 9.5
+global_batch_tokens: 262144
+stage1_seq_len: 1024
+stage1_micro_batch_size: 8
+stage2_seq_len: 2048
+stage2_micro_batch_size: 4
+precision: bf16
+compile_model: false
+seed: 1337
+log_every_steps: 10
+val_every_steps: 250
+ckpt_every_steps: 500
+export_hf_on_finish: true
+
+model:
+  vocab_size: 49152
+  padded_vocab_size: 49152
+  n_layers: 16
+  d_model: 768
+  n_heads: 12
+  n_kv_heads: 4
+  d_ff: 2048
+  max_seq_len: 4096
+  rope_theta: 100000.0
+  rms_norm_eps: 1.0e-6
+  bos_token_id: 0
+  tie_word_embeddings: true
+  use_qk_norm: true
+  use_value_residual: true
+  use_attn_output_gate: true
+  use_doc_masking: true
+  ce_chunk_tokens: 2048
+  gradient_checkpointing: true
+
+optim:
+  optimizer_type: normuon_adamw
+  lr: 0.0015
+  min_lr_ratio: 0.05
+  weight_decay: 0.1
+  beta1: 0.9
+  beta2: 0.95
+  muon_momentum: 0.95
+  muon_ns_steps: 5
+  grad_clip: 1.0
+  lr_schedule: wsd
+  warmup_fraction: 0.02
+  cooldown_fraction: 0.18
+  ema_enabled: true
+  ema_decay: 0.995
+  ema_update_every: 10

@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pretrain"
+version = "0.1.0"
+description = "Scalable LLM Pre-Training from Desktop RTX 3080 to Multi-GPU Cloud Clusters"
+readme = "README.md"
+requires-python = ">=3.10"
+license = "MIT"
+dependencies = [
+    "torch>=2.4.0",
+    "numpy>=1.26.0",
+    "pyyaml>=6.0.1",
+    "tqdm>=4.66.0",
+    "tokenizers>=0.19.0",
+    "transformers>=4.44.0",
+    "datasets>=2.20.0",
+    "safetensors>=0.4.3",
+    "tiktoken>=0.7.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+telemetry = [
+    "wandb>=0.17.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["pretrain*"]
