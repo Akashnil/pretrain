@@ -20,12 +20,28 @@ import json
 import math
 from pathlib import Path
 import re
-from typing import Dict, List, Optional, Sequence, Tuple
+import time
+from typing import Callable, Dict, List, Optional, Sequence, Tuple, TypeVar
 
 import torch
 import torch.nn.functional as F
 from tqdm import tqdm
 from transformers import AutoModelForCausalLM, AutoTokenizer
+
+_T = TypeVar("_T")
+
+
+def _hf_retry(fn: Callable[[], _T], retries: int = 5) -> _T:
+    last_exc: Optional[Exception] = None
+    for attempt in range(1, retries + 1):
+        try:
+            return fn()
+        except Exception as exc:  # noqa: BLE001
+            last_exc = exc
+            wait_s = min(25.0, 1.5 * (2 ** (attempt - 1)))
+            print(f"  ! [HF Retry {attempt}/{retries}] {type(exc).__name__}: {exc}. Waiting {wait_s:.1f}s...", flush=True)
+            time.sleep(wait_s)
+    raise RuntimeError(f"HF download failed after {retries} attempts: {last_exc}")
 
 PRETRAINBENCH_GENRE_WEIGHTS: Dict[str, float] = {
     "science": 0.30,
@@ -60,13 +76,17 @@ class CausalLMEvaluatorAdapter:
         self.device = torch.device(device if torch.cuda.is_available() or str(device) == "cpu" else "cpu")
         self.dtype = dtype if self.device.type == "cuda" else torch.float32
 
-        self.tokenizer = AutoTokenizer.from_pretrained(self.model_id, use_fast=True, trust_remote_code=True)
+        self.tokenizer = _hf_retry(
+            lambda: AutoTokenizer.from_pretrained(self.model_id, use_fast=True, trust_remote_code=True)
+        )
         self.tokenizer.clean_up_tokenization_spaces = False
 
-        self.model = AutoModelForCausalLM.from_pretrained(
-            self.model_id,
-            trust_remote_code=True,
-            torch_dtype=self.dtype,
+        self.model = _hf_retry(
+            lambda: AutoModelForCausalLM.from_pretrained(
+                self.model_id,
+                trust_remote_code=True,
+                torch_dtype=self.dtype,
+            )
         ).to(self.device)
         self.model.eval()
 
@@ -277,7 +297,7 @@ def evaluate_lambada(
     """Evaluate OpenAI LAMBADA final-word Perplexity and Exact-Match Accuracy."""
     from datasets import load_dataset
 
-    ds = load_dataset("EleutherAI/lambada_openai", "default", split="test")
+    ds = _hf_retry(lambda: load_dataset("EleutherAI/lambada_openai", "default", split="test"))
     total_nll = 0.0
     total_words = 0
     correct = 0
