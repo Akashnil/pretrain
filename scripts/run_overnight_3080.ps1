@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
     Full Overnight Windows Desktop RTX 3080 (10 GB) Pre-Training Pipeline.
@@ -39,10 +39,45 @@ $ES_SYSTEM_REQUIRED = [uint32]1          # 0x00000001
 
 New-Item -ItemType Directory -Force -Path "runs\stage1_139m_overnight_3080" | Out-Null
 $LogPath = "runs\stage1_139m_overnight_3080\overnight_console.log"
+$DashPath = Join-Path (Get-Location) "runs\stage1_139m_overnight_3080\dashboard.html"
+
+# Helper: in Windows PowerShell 5.1, `2>&1` under `$ErrorActionPreference = "Stop"` aborts on any
+# stderr warning or tqdm progress bar (`NativeCommandError`). Temporarily use `Continue`, unwrap
+# stderr ErrorRecords to plain strings, tee to log, and check `$LASTEXITCODE` explicitly.
+function Invoke-LoggedPython {
+    param(
+        [Parameter(Mandatory = $true)][string[]]$Arguments,
+        [Parameter(Mandatory = $true)][string]$StepName
+    )
+    $PrevEAP = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        & $VenvPy @Arguments 2>&1 | ForEach-Object { "$_" } | Tee-Object -FilePath $LogPath -Append
+        $ExitCode = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $PrevEAP
+    }
+    if ($ExitCode -ne 0) {
+        throw "$StepName failed with exit code $ExitCode."
+    }
+}
+
+# Write an initial status dashboard immediately so opening dashboard.html during Step 1 works right away
+if (-not (Test-Path $DashPath)) {
+    @"
+<!DOCTYPE html><html><head><meta charset="utf-8"/><meta http-equiv="refresh" content="15"/>
+<title>PreTrain Live Monitor</title>
+<style>body{background:#020617;color:#e2e8f0;font-family:system-ui,sans-serif;padding:32px;}</style></head>
+<body><h2>PreTrain Overnight Run — Preparing 5-Genre Dataset Shards (Step 1/3)...</h2>
+<p style="color:#94a3b8;">This page auto-refreshes every 15 seconds and will switch to live GPU training charts automatically once Step 2/3 begins (~10-15 mins).</p>
+</body></html>
+"@ | Set-Content -Path $DashPath -Encoding UTF8
+}
 
 Write-Host "==========================================================================" -ForegroundColor Green
 Write-Host " PreTrain Stage-1 Overnight Run (RTX 3080 10GB) | Target: $TargetHours hrs" -ForegroundColor Green
-Write-Host " Console log mirrored to: $LogPath" -ForegroundColor Green
+Write-Host " Console log mirrored to : $LogPath" -ForegroundColor Green
+Write-Host " Live browser dashboard  : $DashPath" -ForegroundColor Green
 Write-Host " Windows idle sleep temporarily inhibited (monitors can still sleep)." -ForegroundColor Green
 Write-Host "==========================================================================" -ForegroundColor Green
 
@@ -59,20 +94,17 @@ try {
     }
 
     if ($NeedPrep) {
-        Write-Host "`n>>> [Step 1/3] Preparing 2.35B-Token Decontaminated 5-Genre Shards & 49k BPE Tokenizer <<<" -ForegroundColor Cyan
-        & $VenvPy -m pretrain.data.prepare --preset overnight_3080 --data-dir data 2>&1 | Tee-Object -FilePath $LogPath -Append
-        if ($LASTEXITCODE -ne 0) { throw "Data preparation failed with exit code $LASTEXITCODE." }
+        Write-Host "`n>>> [Step 1/3] Preparing 880M-Token Decontaminated 5-Genre Shards & 49k BPE Tokenizer <<<" -ForegroundColor Cyan
+        Invoke-LoggedPython -StepName "Data preparation" -Arguments @("-u", "-m", "pretrain.data.prepare", "--preset", "overnight_3080", "--data-dir", "data")
     } else {
-        Write-Host "`n>>> [Step 1/3] Reusing existing `overnight_3080` shards in .\data\shards <<<" -ForegroundColor Cyan
+        Write-Host "`n>>> [Step 1/3] Reusing existing 'overnight_3080' shards in .\data\shards <<<" -ForegroundColor Cyan
     }
 
     Write-Host "`n>>> [Step 2/3] Launching ModernGPT-139M Overnight Pre-Training ($TargetHours hrs) <<<" -ForegroundColor Cyan
-    & $VenvPy train.py --config configs\stage1_139m_overnight_3080.yaml --resume $Resume --target-hours $TargetHours 2>&1 | Tee-Object -FilePath $LogPath -Append
-    if ($LASTEXITCODE -ne 0) { throw "Training failed with exit code $LASTEXITCODE." }
+    Invoke-LoggedPython -StepName "Training" -Arguments @("-u", "train.py", "--config", "configs\stage1_139m_overnight_3080.yaml", "--resume", $Resume, "--target-hours", "$TargetHours")
 
     Write-Host "`n>>> [Step 3/3] Running Full Honest Evaluation vs. OpenAI GPT-2 (124M & 355M) <<<" -ForegroundColor Cyan
-    & $VenvPy eval.py --model runs\stage1_139m_overnight_3080\final_model --data-dir data --compare-gpt2 --compare-gpt2-medium 2>&1 | Tee-Object -FilePath $LogPath -Append
-    if ($LASTEXITCODE -ne 0) { throw "Evaluation failed with exit code $LASTEXITCODE." }
+    Invoke-LoggedPython -StepName "Evaluation" -Arguments @("-u", "eval.py", "--model", "runs\stage1_139m_overnight_3080\final_model", "--data-dir", "data", "--compare-gpt2", "--compare-gpt2-medium")
 
     Write-Host "`n=== OVERNIGHT RUN COMPLETE! ===" -ForegroundColor Green
     Write-Host "Exported HF Model : runs\stage1_139m_overnight_3080\final_model" -ForegroundColor Green
