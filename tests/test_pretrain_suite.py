@@ -185,3 +185,28 @@ def test_jsonl_unicode_line_separators_in_val_bpb(tmp_path: Path) -> None:
     )
     metrics = evaluate_fast_val_bpb(model, tok, val_file, torch.device("cpu"), nullcontext())
     assert "val_bpb_weighted" in metrics
+
+
+def test_monitor_deduplicates_restarted_runs(tmp_path: Path) -> None:
+    import json
+
+    from monitor import build_dashboard
+
+    run_dir = tmp_path / "smoke_test_run"
+    run_dir.mkdir()
+    mfile = run_dir / "metrics.jsonl"
+    # Simulate aborted Run #1 (steps 1..100) followed by fresh Run #2 (steps 1..200)
+    rows = [
+        {"type": "train", "step": 1, "total_steps": 457, "tokens_seen": 65536, "loss": 10.8, "lr": 0.001, "tok_per_sec": 40000, "peak_vram_gb": 1.9, "eta_sec": 300},
+        {"type": "train", "step": 100, "total_steps": 457, "tokens_seen": 6553600, "loss": 5.5, "lr": 0.002, "tok_per_sec": 43000, "peak_vram_gb": 1.9, "eta_sec": 200},
+        {"type": "train", "step": 1, "total_steps": 457, "tokens_seen": 65536, "loss": 10.7, "lr": 0.001, "tok_per_sec": 41000, "peak_vram_gb": 1.9, "eta_sec": 300},
+        {"type": "train", "step": 200, "total_steps": 457, "tokens_seen": 13107200, "loss": 4.2, "lr": 0.002, "tok_per_sec": 44000, "peak_vram_gb": 1.9, "eta_sec": 100},
+    ]
+    mfile.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    summary = build_dashboard(run_dir)
+    assert "step 200/457" in summary
+    html = (run_dir / "dashboard.html").read_text(encoding="utf-8")
+    # Polyline should have exactly 2 points from Run #2 (not 4 overlapping points!)
+    loss_section = html.split("Training Cross-Entropy Loss")[1].split("</svg>")[0]
+    points_attr = loss_section.split('points="')[1].split('"')[0]
+    assert len(points_attr.split()) == 2

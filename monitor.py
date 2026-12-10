@@ -54,8 +54,7 @@ def build_dashboard(run_dir: Path) -> str:
     if not metrics_path.exists():
         return "No metrics.jsonl found yet."
 
-    train_rows = []
-    val_rows = []
+    raw_events = []
     with metrics_path.open("r", encoding="utf-8") as mf:
         for line in mf:
             if not line.strip():
@@ -64,10 +63,23 @@ def build_dashboard(run_dir: Path) -> str:
                 row = json.loads(line)
             except json.JSONDecodeError:
                 continue
-            if row.get("type") == "train":
-                train_rows.append(row)
-            elif row.get("type") == "val":
-                val_rows.append(row)
+            if row.get("type") in ("train", "val") and "step" in row:
+                raw_events.append(row)
+
+    # Deduplicate overlapping restarts/resumes: whenever a new `train` event has `step <= last_train_step`,
+    # trim all prior train & val events from `>= step` so only the latest active trajectory is plotted.
+    clean_events = []
+    last_train_step = -1
+    for ev in raw_events:
+        s = int(ev["step"])
+        if ev["type"] == "train":
+            if s <= last_train_step:
+                clean_events = [prev for prev in clean_events if int(prev["step"]) < s]
+            last_train_step = s
+        clean_events.append(ev)
+
+    train_rows = [r for r in clean_events if r["type"] == "train"]
+    val_rows = [r for r in clean_events if r["type"] == "val"]
 
     if not train_rows:
         return "metrics.jsonl exists, waiting for step 1..."
@@ -107,7 +119,8 @@ def build_dashboard(run_dir: Path) -> str:
   .card {{ background:#0f172a; border:1px solid #1e293b; border-radius:10px; padding:14px; }}
   .label {{ color:#94a3b8; font-size:12px; text-transform:uppercase; }}
   .val {{ font-size:22px; font-weight:700; margin-top:4px; color:#f8fafc; }}
-  .charts {{ display:grid; grid-template-columns:repeat(auto-fit,minmax(460px,1fr)); gap:16px; }}
+  .charts {{ display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:16px; }}
+  @media (max-width: 960px) {{ .charts {{ grid-template-columns:1fr; }} }}
   .panel {{ background:#0f172a; border:1px solid #1e293b; border-radius:10px; padding:14px; }}
   h3 {{ margin:0 0 10px 0; font-size:14px; color:#cbd5e1; }}
 </style>

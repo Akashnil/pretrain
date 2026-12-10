@@ -350,6 +350,24 @@ def train(
         print("=" * 78)
 
     metrics_file = out_dir / "metrics.jsonl"
+    if is_master:
+        if start_step == 0:
+            # Fresh run (`--resume none` or new directory): clear stale metrics from prior attempts
+            metrics_file.unlink(missing_ok=True)
+        elif metrics_file.exists():
+            # Resumed run: trim any orphaned metrics logged after `start_step` before the interruption
+            kept_lines = []
+            with metrics_file.open("r", encoding="utf-8") as mf:
+                for line in mf:
+                    if not line.strip():
+                        continue
+                    try:
+                        obj = json.loads(line)
+                        if int(obj.get("step", 0)) <= start_step:
+                            kept_lines.append(line if line.endswith("\n") else line + "\n")
+                    except json.JSONDecodeError:
+                        continue
+            metrics_file.write_text("".join(kept_lines), encoding="utf-8")
     wandb_run = None
     if use_wandb and is_master:
         try:
