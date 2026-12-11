@@ -107,16 +107,18 @@ class RotaryEmbedding(nn.Module):
     def __init__(self, head_dim: int, base: float = 100000.0) -> None:
         super().__init__()
         self.head_dim = head_dim
-        self.base = base
-        inv_freq = 1.0 / (base ** (torch.arange(0, head_dim, 2, dtype=torch.float32) / head_dim))
-        self.register_buffer("inv_freq", inv_freq, persistent=False)
+        self.base = float(base)
+        self._cached_inv_freq: Optional[torch.Tensor] = None
 
     def forward(self, pos_ids: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-        if self.inv_freq.is_meta or self.inv_freq.device != pos_ids.device:
-            self.inv_freq = 1.0 / (
-                self.base ** (torch.arange(0, self.head_dim, 2, device=pos_ids.device, dtype=torch.float32) / self.head_dim)
+        # Never use a non-persistent register_buffer here: transformers 5.x initializes on `meta`
+        # and materializes missing non-persistent buffers via uninitialized `torch.empty_like`!
+        if self._cached_inv_freq is None or self._cached_inv_freq.device != pos_ids.device:
+            self._cached_inv_freq = 1.0 / (
+                self.base
+                ** (torch.arange(0, self.head_dim, 2, device=pos_ids.device, dtype=torch.float32) / self.head_dim)
             )
-        freqs = pos_ids.unsqueeze(-1).float() * self.inv_freq.unsqueeze(0).unsqueeze(0)
+        freqs = pos_ids.unsqueeze(-1).float() * self._cached_inv_freq.unsqueeze(0).unsqueeze(0)
         return freqs.cos().unsqueeze(1), freqs.sin().unsqueeze(1)
 
 
