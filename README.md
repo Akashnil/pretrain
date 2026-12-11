@@ -4,6 +4,7 @@ Clean, high-efficiency LLM pre-training stack built from scratch in PyTorch 2.x.
 
 - **System Design & Cloud Compute Guide:** [`docs/DESIGN.md`](docs/DESIGN.md)
 - **Stage 1 Technical Choices & PreTrainBench Synthesis:** [`docs/STAGE1_CHOICES.md`](docs/STAGE1_CHOICES.md)
+- **Stage 1 Overnight Benchmark Results (9h RTX 3080 vs. GPT-2):** [`docs/STAGE1_RESULTS.md`](docs/STAGE1_RESULTS.md)
 
 ![PreTrain Live Training Dashboard (`smoke_32m` on Desktop RTX 3080)](docs/assets/live_dashboard_smoke32m.png)
 *Zero-dependency live training dashboard (`runs/<run_name>/dashboard.html`, auto-refreshing every 15s) from a ~10-minute `ModernGPT-32M` smoke run on a Windows desktop RTX 3080 (`43,728 tok/s`, `1.95 GB` peak VRAM, `1.3753` held-out 5-genre BPB).*
@@ -52,9 +53,30 @@ powershell -ExecutionPolicy Bypass -File .\scripts\run_overnight_3080.ps1 -Targe
 *(If interrupted at any point, simply re-run the exact same command—`--resume auto` picks up seamlessly from the latest 500-step checkpoint!)*
 
 ### Step 4: Generate Text From Your Trained Model
+Interactive multi-prompt mode (loads the model onto your GPU once):
 ```powershell
-.\.venv\Scripts\python.exe generate.py --model runs\stage1_139m_overnight_3080\final_model --prompt "In physics, the second law of thermodynamics states that"
+.\.venv\Scripts\python.exe generate.py --interactive
 ```
+Or single-prompt CLI generation:
+```powershell
+.\.venv\Scripts\python.exe generate.py --prompt "In thermodynamics, the second law states that" --temperature 0.7 --repetition-penalty 1.15
+```
+
+---
+
+## Stage 1 Local Proof Results (`ModernGPT-139M`, 9 Hours on Desktop RTX 3080)
+
+Trained from scratch in **9.01 hours** on a single Windows desktop RTX 3080 (`581.2M` tokens, `3.84 GB` peak VRAM) across 100% open, strictly decontaminated data. Full report in [`docs/STAGE1_RESULTS.md`](docs/STAGE1_RESULTS.md):
+
+| Benchmark Metric | `ModernGPT-139M` (Ours, `0.58B` tok) | OpenAI `GPT-2 Small` (`124M`, `~9B` tok) | OpenAI `GPT-2 Medium` (`355M`, `~9B` tok) |
+| :--- | :---: | :---: | :---: |
+| **External Zero-Shot Avg (`0-100` ↑, 6 tasks)** | **14.89** | 14.56 | 19.78 |
+| **HellaSwag / SciQ / ARC-Challenge (`%` ↑)** | **37.8% / 49.8% / 21.4%** | 36.0% / 47.6% / 20.0% | 42.0% / 53.4% / 23.4% |
+| **Held-Out 5-Genre Weighted BPB (`↓`)** | **0.9593** | 1.0910 | **0.9564** |
+| **Held-Out Code / Fiction / Encyclopedia BPB (`↓`)** | **0.6473** / **1.2253** / 1.0354 | 1.1180 / 1.3425 / **1.0254** | 0.9032 / 1.1807 / 0.9281 |
+| **WikiText-2/103 BPB (`↓`) / LAMBADA Acc (`%` ↑)** | 1.1093 / 25.93% | **1.0224 / 32.21%** | 0.9264 / 41.84% |
+
+*At `15.5x` fewer tokens (`0.58B` vs `~9B`), `ModernGPT-139M` already beats `GPT-2 Small` on external zero-shot reasoning (`14.89` vs `14.56`) and matches `GPT-2 Medium` on 5-genre BPB (`0.9593` vs `0.9564`).*
 
 ---
 
